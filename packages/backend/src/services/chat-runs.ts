@@ -15,6 +15,7 @@
  * identical.
  */
 
+import { PROVIDER_CODES } from '../llm/provider-registry.js';
 import { EventEmitter } from 'node:events';
 import type { FastifyReply } from 'fastify';
 import { addAssistantMessage, type ToolCallPart, type TurnPart, type TurnStatus } from '../repositories/chat-conversations.js';
@@ -79,6 +80,7 @@ export type RunStatus = 'running' | TurnStatus;
 /** Notices a turn may show (CHAT-BUILD-01). */
 export const NOTICE_SUMMARY_CHARS = 2400;
 export const NOTICE_CODES = new Set(['rate_limited', 'claude_key_missing', 'local_model_slow', 'injection', 'summarized', 'plan_limit', 'images_not_seen', 'not_signed_in', 'run_stopped', 'claim_unchecked']);
+export { PROVIDER_CODES };
 /** Notices kept with the stored reply (CH10): the owner sees them again when the chat opens. */
 const KEPT_NOTICES = new Set(['injection', 'summarized', 'plan_limit', 'images_not_seen', 'not_signed_in', 'run_stopped', 'claim_unchecked']);
 /** Runs one user may have running at the same time. */
@@ -176,7 +178,7 @@ export class ChatRun {
       if (type === 'text' && frame.content) this.addText('text', String(frame.content));
       return; // the run's own 'end' event closes the stream
     }
-    if (type === 'error') { this.error = ['model_unavailable', 'local_model_missing', 'lmstudio_not_running', 'usage_limit', 'subscription_org_blocked'].includes(String(frame.code)) ? String(frame.code) : 'failed'; return; }
+    if (type === 'error') { this.error = ['model_unavailable', 'local_model_missing', 'lmstudio_not_running', 'usage_limit', 'subscription_org_blocked', ...PROVIDER_CODES].includes(String(frame.code)) ? String(frame.code) : 'failed'; return; }
     if (type === 'text' || type === 'reasoning') {
       const content = typeof frame.content === 'string' ? frame.content : '';
       if (!content) return;
@@ -191,6 +193,11 @@ export class ChatRun {
       const text = typeof frame.text === 'string' ? redactImportText(frame.text.slice(0, code === 'summarized' ? NOTICE_SUMMARY_CHARS : 300)).text : undefined;
       if (KEPT_NOTICES.has(code) && !this.parts.some((p) => p.kind === 'notice' && p.code === code)) this.parts.push({ kind: 'notice', code, ...(text ? { text } : {}) });
       this.emit({ type: 'notice', code, ...(Number.isFinite(frame.waitSec) ? { waitSec: Number(frame.waitSec) } : {}), ...(typeof frame.model === 'string' ? { model: frame.model.slice(0, 100) } : {}), ...(text ? { text } : {}) });
+      // Events wait until the reply is checked; a wait is only useful while it lasts, so it also goes out live (numbers only).
+      if (code === 'rate_limited' && Number.isFinite(frame.waitSec) && !this.published && this.status === 'running') {
+        this.waitUntil = this.clock() + Math.max(0, Math.min(600, Number(frame.waitSec))) * 1000;
+        this.emitter.emit('preview', this.livePreview());
+      }
       return;
     }
     // Unknown frames (provider notes, metadata) are not shown or stored.
@@ -228,6 +235,13 @@ export class ChatRun {
   private lastPreview = 0;
   /** CHAT-LIVE-01: the newest preview, sent at once to a reader that (re)attaches while the run works. */
   latestPreview?: Record<string, unknown>;
+  /** When the model's company may be asked again (it asked to wait); cleared by the next work. */
+  private waitUntil?: number;
+  /** What a reader sees when it (re)attaches: the newest preview, with the seconds still to wait. */
+  livePreview(): Record<string, unknown> | undefined {
+    const left = this.waitUntil === undefined ? 0 : Math.ceil((this.waitUntil - this.clock()) / 1000);
+    return left > 0 ? { ...(this.latestPreview ?? { type: 'preview', content: '' }), waitSec: left } : this.latestPreview;
+  }
   private previewTimer?: ReturnType<typeof setTimeout>;
   private previewSoon() {
     if (this.previewTimer || this.published) return;
@@ -235,7 +249,7 @@ export class ChatRun {
     this.previewTimer = setTimeout(() => {
       this.previewTimer = undefined;
       if (this.published || this.status !== 'running') return;
-      this.lastPreview = this.clock();
+      this.lastPreview = this.clock(); this.waitUntil = undefined;
       const last = this.parts.at(-1);
       const tool = [...this.parts].reverse().find((p): p is Extract<TurnPart, { kind: 'tools' }> => p.kind === 'tools');
       this.latestPreview = { type: 'preview', content: last?.kind === 'text' ? previewText(last.text) : '', ...(tool && last?.kind === 'tools' ? { tool: tool.calls.at(-1)?.name ?? '' } : {}), ...liveWork(this.parts) };
